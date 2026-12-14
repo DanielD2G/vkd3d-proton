@@ -25711,10 +25711,18 @@ unlock:
 
 static void d3d12_command_queue_interleave_batches(struct d3d12_command_queue *queue, bool active)
 {
-    /* Keep suspended render passes within one submit. Wait only on an older, published
-     * batch before acquiring the shared queue, leaving one batch for the GPU. */
-    if (active && queue->prior_batch_timeline)
-        d3d12_command_queue_wait_staggered_submission(queue, queue->prior_batch_timeline);
+    uint64_t value = queue->prior_batch_timeline;
+
+    if (active && value)
+    {
+        /* A single COMPUTE immediately after DIRECT already keeps the GPU fed.
+         * Let its peer submit again while waiting on the published DIRECT signal. */
+        if (queue->last_submission_timeline_value > value &&
+                vkd3d_atomic_uint64_load_explicit(&queue->vkd3d_queue->last_compute_timeline,
+                        vkd3d_memory_order_relaxed) == queue->last_submission_timeline_value + 1)
+            value = queue->last_submission_timeline_value;
+        d3d12_command_queue_wait_staggered_submission(queue, value);
+    }
     queue->prior_batch_timeline = active ? queue->last_submission_timeline_value : 0;
 }
 
@@ -25984,6 +25992,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
         if (vr != VK_SUCCESS)
             break;
+
+        if (!fallback && command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+                command_queue->device->workarounds.tiler_suspend_resume)
+            vkd3d_atomic_uint64_store_explicit(&vkd3d_queue->last_compute_timeline,
+                    signal_semaphore_infos[0].value, vkd3d_memory_order_relaxed);
 
         /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
          * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,

@@ -3734,6 +3734,7 @@ struct vkd3d_queue
     VkCommandBuffer barrier_command_buffer;
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
+    uint64_t last_compute_timeline;
 
     uint32_t vk_family_index;
     uint32_t vk_queue_index;
