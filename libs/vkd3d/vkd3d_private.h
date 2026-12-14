@@ -3939,6 +3939,8 @@ struct d3d12_command_queue
     uint64_t last_submission_timeline_value;
     UINT64 last_submission_time_ns;
     bool stagger_submissions;
+    uint64_t prior_batch_timeline;
+    uint64_t last_compute_batch_time_ns;
 
     struct vkd3d_fence_worker fence_worker;
     struct vkd3d_private_store private_store;

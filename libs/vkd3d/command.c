@@ -25588,7 +25588,7 @@ static VkResult d3d12_command_queue_submit_split_locked(struct d3d12_device *dev
 	return VK_SUCCESS;
 }
 
-static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_queue *command_queue)
+static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_queue *command_queue, uint64_t value)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
     VkSemaphoreWaitInfo wait_info;
@@ -25598,10 +25598,50 @@ static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_q
     wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     wait_info.semaphoreCount = 1;
     wait_info.pSemaphores = &command_queue->vkd3d_queue->submission_timeline;
-    wait_info.pValues = &command_queue->last_submission_timeline_value;
+    wait_info.pValues = &value;
 
     if ((vr = VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &wait_info, UINT64_MAX))))
         ERR("Failed to wait for semaphore, vr %d.\n", vr);
+}
+
+static bool d3d12_command_queue_has_active_compute_peer(struct d3d12_command_queue *command_queue)
+{
+    struct vkd3d_queue *queue = command_queue->vkd3d_queue;
+    uint64_t now, last;
+    bool active = false;
+    unsigned int i;
+
+    if (command_queue->device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP)
+        return false;
+
+    if (command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        /* last_submission_time_ns also activates the CPU fence wait path. */
+        vkd3d_atomic_uint64_store_explicit(&command_queue->last_compute_batch_time_ns,
+                vkd3d_get_current_time_ns(), vkd3d_memory_order_relaxed);
+        return false;
+    }
+    if (command_queue->desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return false;
+
+    pthread_mutex_lock(&queue->command_queue_mutex);
+    now = vkd3d_get_current_time_ns();
+    for (i = 0; i < queue->command_queue_count; ++i)
+    {
+        struct d3d12_command_queue *peer = queue->command_queues[i];
+
+        if (peer->desc.Type != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+            continue;
+
+        last = vkd3d_atomic_uint64_load_explicit(&peer->last_compute_batch_time_ns, vkd3d_memory_order_relaxed);
+        if (last && last + VKD3D_QUEUE_INACTIVE_THRESHOLD_NS > now)
+        {
+            active = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&queue->command_queue_mutex);
+    return active;
 }
 
 static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command_queue *command_queue)
@@ -25614,9 +25654,8 @@ static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command
     if (VKD3D_CONFIG_FLAG_IS_SET(NO_STAGGERED_SUBMIT))
         return false;
 
-    /* Cannot meaningfully stagger submits if we're doing suspend resume style render passes. */
     if (command_queue->device->workarounds.tiler_suspend_resume)
-        return false;
+        return d3d12_command_queue_has_active_compute_peer(command_queue);
 
     pthread_mutex_lock(&command_queue->vkd3d_queue->command_queue_mutex);
 
@@ -25670,6 +25709,15 @@ unlock:
     return ret;
 }
 
+static void d3d12_command_queue_interleave_batches(struct d3d12_command_queue *queue, bool active)
+{
+    /* Keep suspended render passes within one submit. Wait only on an older, published
+     * batch before acquiring the shared queue, leaving one batch for the GPU. */
+    if (active && queue->prior_batch_timeline)
+        d3d12_command_queue_wait_staggered_submission(queue, queue->prior_batch_timeline);
+    queue->prior_batch_timeline = active ? queue->last_submission_timeline_value : 0;
+}
+
 static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
         const struct d3d12_command_queue_submission_execute *exec,
         VkCommandBufferSubmitInfo *transition_cmd,
@@ -25702,6 +25750,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
           command_queue, exec->cmd_count, exec->cmd);
 
     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
+    if (command_queue->device->workarounds.tiler_suspend_resume)
+    {
+        d3d12_command_queue_interleave_batches(command_queue, stagger_submissions);
+        stagger_submissions = false;
+    }
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
     {
@@ -25948,7 +26001,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
             /* Wait for previous submission from the current virtual queue to complete.
              * This essentially allows one command buffer in flight in order to reduce
              * GPU idle time, as well as delays when processing pending signals. */
-            d3d12_command_queue_wait_staggered_submission(command_queue);
+            d3d12_command_queue_wait_staggered_submission(command_queue, command_queue->last_submission_timeline_value);
 
             if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
             {
@@ -26736,6 +26789,8 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
     queue->submissions_size = 0;
     queue->drain_count = 0;
     queue->queue_drain_count = 0;
+    queue->prior_batch_timeline = 0;
+    queue->last_compute_batch_time_ns = 0;
 
     if ((rc = pthread_mutex_init(&queue->queue_lock, NULL)) < 0)
     {
