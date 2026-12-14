@@ -17,6 +17,7 @@
  */
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+#define VKD3D_PRESENT_WAIT_POLL_NS (100ull * 1000 * 1000)
 
 #ifdef _WIN32
 #include "vkd3d_win32.h"
@@ -543,6 +544,10 @@ static void dxgi_vk_swap_chain_cleanup_low_latency(struct dxgi_vk_swap_chain *ch
 
 static void dxgi_vk_swap_chain_cleanup_waiter_thread(struct dxgi_vk_swap_chain *chain)
 {
+    pthread_mutex_lock(&chain->wait_thread.lock);
+    chain->wait_thread.skip_waits = true;
+    pthread_mutex_unlock(&chain->wait_thread.lock);
+
     dxgi_vk_swap_chain_push_present_id(chain, 0, 0, 0, true);
     pthread_join(chain->wait_thread.thread, NULL);
     pthread_mutex_destroy(&chain->wait_thread.lock);
@@ -1662,6 +1667,16 @@ static void dxgi_vk_swap_chain_drain_waiter(struct dxgi_vk_swap_chain *chain)
         pthread_cond_wait(&chain->wait_thread.cond, &chain->wait_thread.lock);
     chain->wait_thread.skip_waits = false;
     pthread_mutex_unlock(&chain->wait_thread.lock);
+}
+
+static bool dxgi_vk_swap_chain_should_skip_present_waits(struct dxgi_vk_swap_chain *chain)
+{
+    bool skip_waits;
+
+    pthread_mutex_lock(&chain->wait_thread.lock);
+    skip_waits = chain->wait_thread.skip_waits;
+    pthread_mutex_unlock(&chain->wait_thread.lock);
+    return skip_waits;
 }
 
 static void dxgi_vk_swap_chain_destroy_swapchain_in_present_task(struct dxgi_vk_swap_chain *chain)
@@ -3635,8 +3650,10 @@ static void *dxgi_vk_swap_chain_wait_worker(void *chain_)
         {
             cookie = vkd3d_queue_timeline_trace_register_present_wait(timeline_trace, entry.id);
             /* In skip wait mode we just need to make sure that we signal latency fences properly. */
-            if (!chain->wait_thread.skip_waits)
+            if (!dxgi_vk_swap_chain_should_skip_present_waits(chain))
             {
+                VkResult vr;
+
                 /* We don't really care if we observed OUT_OF_DATE or something here. */
                 if (chain->present.wait2)
                 {
@@ -3644,14 +3661,24 @@ static void *dxgi_vk_swap_chain_wait_worker(void *chain_)
                     memset(&wait_info, 0, sizeof(wait_info));
                     wait_info.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR;
                     wait_info.presentId = entry.id;
-                    wait_info.timeout = UINT64_MAX;
-                    VK_CALL(vkWaitForPresent2KHR(chain->queue->device->vk_device, chain->present.vk_swapchain,
-                            &wait_info));
+                    wait_info.timeout = VKD3D_PRESENT_WAIT_POLL_NS;
+                    do
+                    {
+                        vr = VK_CALL(vkWaitForPresent2KHR(chain->queue->device->vk_device,
+                                chain->present.vk_swapchain, &wait_info));
+                    }
+                    while (vr == VK_TIMEOUT &&
+                            !dxgi_vk_swap_chain_should_skip_present_waits(chain));
                 }
                 else
                 {
-                    VK_CALL(vkWaitForPresentKHR(chain->queue->device->vk_device, chain->present.vk_swapchain,
-                            entry.id, UINT64_MAX));
+                    do
+                    {
+                        vr = VK_CALL(vkWaitForPresentKHR(chain->queue->device->vk_device,
+                                chain->present.vk_swapchain, entry.id, VKD3D_PRESENT_WAIT_POLL_NS));
+                    }
+                    while (vr == VK_TIMEOUT &&
+                            !dxgi_vk_swap_chain_should_skip_present_waits(chain));
                 }
             }
             vkd3d_queue_timeline_trace_complete_present_wait(timeline_trace, cookie);

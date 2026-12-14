@@ -8406,10 +8406,30 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
 
     if (dyn_state->viewport_count)
     {
+        /* In D3D12, viewports and scissors not defined by the last RSSetViewports call
+         * are disabled, so primitives that select them via SV_ViewportArrayIndex are
+         * dropped. In Vulkan, a ViewportIndex >= viewportCount is undefined, and RADV
+         * rasterizes such primitives with stale state from an earlier multi-viewport
+         * draw. Pad the unused slots with a valid viewport and an empty scissor so
+         * those primitives are discarded, as in D3D12. */
+        const VkPhysicalDeviceLimits *vp_limits = &list->device->device_info.properties2.properties.limits;
+        uint32_t padded_count = dyn_state->viewport_count;
+
+        if (list->device->device_info.features2.features.multiViewport)
+        {
+            padded_count = max(padded_count, min(vp_limits->maxViewports,
+                    (uint32_t)D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
+        }
+
         if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_VIEWPORT)
         {
+            VkViewport padded_viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+
+            for (i = 0; i < padded_count; i++)
+                padded_viewports[i] = dyn_state->viewports[i < dyn_state->viewport_count ? i : 0];
+
             VK_CALL(vkCmdSetViewportWithCount(list->cmd.vk_command_buffer,
-                    dyn_state->viewport_count, dyn_state->viewports));
+                    padded_count, padded_viewports));
         }
 
         if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_SCISSOR)
@@ -8447,8 +8467,11 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
                 clamped_scissors[i].extent.height = min(scissor->extent.height, (uint32_t)(bottom_right.y - top_left.y));
             }
 
+            for (i = dyn_state->viewport_count; i < padded_count; i++)
+                memset(&clamped_scissors[i], 0, sizeof(clamped_scissors[i]));
+
             VK_CALL(vkCmdSetScissorWithCount(list->cmd.vk_command_buffer,
-                    dyn_state->viewport_count, clamped_scissors));
+                    padded_count, clamped_scissors));
         }
     }
     else

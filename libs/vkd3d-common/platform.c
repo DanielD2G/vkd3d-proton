@@ -289,8 +289,6 @@ enum vkd3d_application_engine_class vkd3d_get_engine_version(uint32_t *major, ui
     WCHAR exe_path[VKD3D_PATH_MAX], path[VKD3D_PATH_MAX];
     enum vkd3d_application_engine_class engine_class;
     const WCHAR *name;
-    HMODULE ntdll;
-    DWORD size;
 
     *major = *minor = *patch = 0;
     GetModuleFileNameW(NULL, exe_path, VKD3D_PATH_MAX);
@@ -310,27 +308,10 @@ enum vkd3d_application_engine_class vkd3d_get_engine_version(uint32_t *major, ui
     if ((engine_class = get_engine_version_from_exe(path, major, minor, patch, false)))
         return engine_class;
 
-    if ((ntdll = GetModuleHandleA("ntdll.dll")))
-    {
-        PFN_NtQueryInformationProcess pfn_NtQueryInformationProcess;
-        PROCESS_BASIC_INFORMATION pbi;
-        HANDLE parent;
-
-        pfn_NtQueryInformationProcess =
-            (PFN_NtQueryInformationProcess)(void *)GetProcAddress(ntdll, "NtQueryInformationProcess");
-
-        if (pfn_NtQueryInformationProcess &&
-            !pfn_NtQueryInformationProcess(GetCurrentProcess(), ProcessBasicInformation, &pbi, sizeof(pbi), NULL) &&
-           (parent = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pbi.InheritedFromUniqueProcessId)))
-        {
-            size = ARRAY_SIZE(path);
-            if (QueryFullProcessImageNameW(parent, 0, path, &size))
-                engine_class = get_engine_version_from_exe(path, major, minor, patch, false);
-            CloseHandle(parent);
-            if (engine_class)
-                return engine_class;
-        }
-    }
+    /* Don't read the parent process's image for its version info.
+     * GetFileVersionInfo() maps the file into this process, and when the
+     * parent is an EAC bootstrapper (e.g. StarCitizen_Launcher.exe, hunt.exe)
+     * EAC reports it as an untrusted system file and kicks the game. */
 
     /* Dubious checks where we spelunk the filesystem. */
 
